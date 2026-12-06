@@ -462,7 +462,13 @@ func migrateSchema(db *sql.DB) error {
 			return fmt.Errorf("add column revoked_at: %w", err)
 		}
 	}
-	return rekeyDevicePollVoters(db)
+	if err := rekeyDevicePollVoters(db); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat_jid, timestamp DESC, id DESC)`); err != nil {
+		return fmt.Errorf("create chat message index: %w", err)
+	}
+	return nil
 }
 
 // devicePollVoter matches voter_jid values carrying a device suffix

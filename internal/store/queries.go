@@ -133,25 +133,8 @@ func (s *Store) ListChats(ctx context.Context, query string, limit, page int, in
 		page = 0
 	}
 
-	var b strings.Builder
-	b.WriteString(chatSelectSQL("chats", includeLastMessage))
-
-	var args []any
-	if query != "" {
-		b.WriteString(" WHERE (LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)")
-		args = append(args, "%"+query+"%", "%"+query+"%")
-	}
-
-	if sortBy == "name" {
-		b.WriteString(" ORDER BY chats.name")
-	} else {
-		b.WriteString(" ORDER BY chats.last_message_time DESC")
-	}
-
-	b.WriteString(" LIMIT ? OFFSET ?")
-	args = append(args, limit, page*limit)
-
-	rows, err := s.db.QueryContext(ctx, b.String(), args...)
+	sqlQuery, args := listChatsSQL(query, limit, page, includeLastMessage, sortBy)
+	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list chats: %w", err)
 	}
@@ -441,18 +424,47 @@ func (s *Store) resolveSenderPhone(sender string) string {
 	return sender
 }
 
+// listChatsSQL builds the ListChats query. When includeLastMessage is true,
+// chats are filtered, sorted, and paginated in a page_chats CTE before joining
+// messages so the correlated latest-message lookup only runs for the returned
+// page instead of every matching chat in the store.
+func listChatsSQL(query string, limit, page int, includeLastMessage bool, sortBy string) (string, []any) {
+	var args []any
+	where := ""
+	if query != "" {
+		where = " WHERE (LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)"
+		args = append(args, "%"+query+"%", "%"+query+"%")
+	}
+	orderCol := "last_message_time DESC"
+	if sortBy == "name" {
+		orderCol = "name"
+	}
+	args = append(args, limit, page*limit)
+
+	if !includeLastMessage {
+		return chatSelectFromSQL("chats", "chats", false) + where + " ORDER BY chats." + orderCol + " LIMIT ? OFFSET ?", args
+	}
+
+	cte := "WITH page_chats AS (SELECT jid, name, last_message_time FROM chats" + where + " ORDER BY chats." + orderCol + " LIMIT ? OFFSET ?) "
+	return cte + chatSelectFromSQL("c", "page_chats c", true) + " ORDER BY c." + orderCol, args
+}
+
 // chatSelectSQL returns the shared 8-column chat projection (jid, name,
 // last_message_time, plus the latest message's content/sender/is_from_me and
 // edit/revoke markers when includeLastMessage) used by both ListChats and
 // GetChat. alias
 // qualifies the chat column references; pass "chats" for an unaliased FROM
-// clause (ListChats) or a short alias like "c" when the caller appends its
+// clause or a short alias like "c" when the caller appends its
 // own WHERE clause on that alias (GetChat).
 func chatSelectSQL(alias string, includeLastMessage bool) string {
 	from := "chats"
 	if alias != "chats" {
 		from = "chats " + alias
 	}
+	return chatSelectFromSQL(alias, from, includeLastMessage)
+}
+
+func chatSelectFromSQL(alias, from string, includeLastMessage bool) string {
 	if !includeLastMessage {
 		return fmt.Sprintf(`SELECT
 		%s.jid,
@@ -479,7 +491,7 @@ func chatSelectSQL(alias string, includeLastMessage bool) string {
 		AND latest_msg.rowid = (
 			SELECT rowid FROM messages
 			WHERE chat_jid = %s.jid
-			ORDER BY timestamp DESC LIMIT 1
+			ORDER BY timestamp DESC, id DESC LIMIT 1
 		)`, alias, alias, alias, from, alias, alias)
 }
 
